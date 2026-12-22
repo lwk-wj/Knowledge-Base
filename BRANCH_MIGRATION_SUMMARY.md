@@ -825,3 +825,66 @@ async getUserPermissionCodes(userId: string): Promise<string[]> {
 | `LLM_ENABLE_THINKING` | 未设置时代码默认开启 | 设为 `'false'` 时关闭 `enable_thinking` |
 | `BOCHA_API_KEY` | 空（可选） | Bocha 联网搜索 Key；不配置时 `web_search` 返回提示信息 |
 
+
+---
+
+## 十五、从 v14 到 v15：文档级可见性权限隔离全链路打通（Document ACL & Multi-Store Visibility）
+
+### 15.1 架构演进与核心目标
+在 v14 完成流式 Agent 对话之后，v15 围绕**“公开 ∪ 所在团队（含担任负责人的团队） ∪ 自己写的；管理员 / 审核员不限制”**这一核心权限模型，打通了认证、团队、文档 CRUD、审批、全文检索（ES `kh_document`）、混合检索/RAG（ES `kh_chunk`）与知识图谱（Neo4j）全链路的数据可见性隔离：
+
+1. **统一权限模型与工具模块（`src/document/document-access.ts`）**：
+   - 定义 `DocumentAccessScope` 与 `accessFromUser(user)`（`ADMIN` / `REVIEWER` 为 `unrestricted: true`）。
+   - 提供读写校验函数：`canReadDocument`（未发布仅作者/管理员/审核员可读；已发布按公开/团队判断）、`canWriteDocument`（仅作者或 `ADMIN` 可写/删/发布/归档/提审）。
+   - 提供 ES filter 生成器：`esVisibilityFilter` 与 `wrapEsQuery`，区分 `kh_document`（camelCase：`isPublic` / `authorId` / `teamId`）与 `kh_chunk`（snake_case：`is_public` / `author_id` / `team_id`），相关性放 `must`、权限放 `filter`，不影响打分。
+   - 提供 Neo4j Cypher 辅助：`neo4jAccessParams` 与 `neo4jDocumentAccessWhere`。
+2. **用户态携带团队集合与团队接口收敛**：
+   - `AuthUser` 新增 `teamIds: string[]`。
+   - `TeamService` 新增 `listAccessibleTeamIds`（成员表 ∪ 担任 `leaderId` 的未软删团队，统一转字符串去重）与 `listMine`。
+   - `UserModule` 引入 `TeamModule`，`UserService.toAuthUser` 改为 `async` 并填充 `teamIds`。
+   - `TeamController` 将 `@Roles(RoleCode.ADMIN)` 从类级别下沉到各个管理端点，`GET /teams/tree` 改为需管理员与 `system:team` 权限，新增 `GET /teams/mine`（登录即可）。
+   - `RolesGuard` 补充 `@Public()` 放行判断，避免公共接口被角色守卫误拦截。
+3. **文档与审核写权限 + 列表/详情读权限**：
+   - `DocumentController` 的 `findAll` 与 `findOne` 传入 `@CurrentUser() user`。
+   - `DocumentService` 列表查询按可见性拼装 SQL 条件；详情按 `canReadDocument` 校验；`update` / `publish` / `archive` / `saveAsDraft` / `remove` 及 `DocumentReviewService.submitReview` 按 `canWriteDocument` 校验。
+   - **轻量级可见性同步**：`DocumentModule` 引入 `PipelineModule`；已发布文档只修改 `isPublic` 或 `teamId` 时（即使在 `requireApproval=true` 需审核模式下），立刻调用 `PipelineOrchestrator.updateVisibility(doc)` 同步三套索引，**不重跑 embedding 与实体抽取**。
+4. **三套索引存储同步写入、Mapping 兼容与查询过滤**：
+   - **ES `kh_document`（`SearchIndexService`）**：启动时调用 `ensureVisibilityMapping()` 补字段；支持 `updateVisibility`（`es.update`）；`searchDocuments` 注入 `scope` 过滤。
+   - **ES `kh_chunk`（`VectorIndexService`、`ChunkingService`、`PipelineOrchestrator`、`pipeline.types.ts`）**：`DocumentChunk` 新增 `isPublic`；启动时补 `is_public` / `author_id` / `team_id` mapping；`updateVisibility` 使用 `updateByQuery` + Painless 脚本批量刷新；`keywordSearch`（`wrapEsQuery`）与 `knnSearch`（`knn.filter`）同时过滤。
+   - **Neo4j（`GraphBuildService`）**：`KnowledgeDocument` 节点写入 `teamId`、`isPublic`；新增 `updateVisibility`；`listNodes`、`listEdges`、`searchGraph`、`getOverview`（含统计、类型分布、Top 5、最近文档、主查询与实体补查）全面接入 `neo4jDocumentAccessWhere`。
+5. **RAG 与图谱接口透传当前用户**：
+   - `SearchController`、`AiController`（`POST /rag/search`）、`AiChatService`、`AiStreamService`、`HybridRetrievalService`（未传 `user` 时默认按空权限受限处理，不放开全库）、`GraphController`（4 个接口）统一透传当前用户 / `DocumentAccessScope`。
+
+> **存量数据提醒**：已有索引中的旧文档不会因 `putMapping` 自动补齐 `isPublic` / `is_public` / `teamId` / `team_id` 字段值；迁移后需对存量已发布文档重新发布或触发一次可见性更新，否则普通用户在检索、RAG 与图谱中可能看不到这些旧文档。
+
+---
+
+### 15.2 涉及变动的文件清单总览（共 23 个代码文件 + 4 个 PDF 测试文件）
+
+| 模块分类 | 变更类型 | 文件路径 | 核心职责 |
+| :--- | :---: | :--- | :--- |
+| **认证与守卫** | 修改 | `src/auth/auth-user.interface.ts` | `AuthUser` 新增 `teamIds: string[]` |
+| | 修改 | `src/auth/roles.guard.ts` | 支持 `@Public()` 装饰器直接放行 |
+| **团队与用户** | 修改 | `src/team/team.service.ts` | 新增 `listAccessibleTeamIds`、`listMine` |
+| | 修改 | `src/team/team.controller.ts` | 角色注解下沉至管理端点，新增 `GET /teams/mine` |
+| | 修改 | `src/user/user.module.ts` | 引入 `TeamModule` |
+| | 修改 | `src/user/user.service.ts` | `toAuthUser` 改为 `async` 并注入 `teamIds` |
+| **文档可见性** | 新建 | `src/document/document-access.ts` | 统一读写权限校验、ES filter 与 Neo4j Cypher 辅助 |
+| | 修改 | `src/document/document-review.service.ts` | 提交审核增加 `canWriteDocument` 校验 |
+| | 修改 | `src/document/document.controller.ts` | `findAll` / `findOne` 传入 `@CurrentUser()` |
+| | 修改 | `src/document/document.module.ts` | 引入 `PipelineModule` |
+| | 修改 | `src/document/document.service.ts` | 列表/详情读过滤、写操作断言、可见性变更即时同步 |
+| **管线与检索** | 修改 | `src/pipeline/types/pipeline.types.ts` | `DocumentChunk` 新增 `isPublic?: boolean` |
+| | 修改 | `src/pipeline/chunking.service.ts` | 分块元数据透传 `isPublic` |
+| | 修改 | `src/pipeline/pipeline.orchestrator.ts` | 新增 `updateVisibility`；透传 `isPublic` / `teamId` |
+| | 修改 | `src/pipeline/search-index.service.ts` | `ensureVisibilityMapping`、`updateVisibility`、查询过滤 |
+| | 修改 | `src/pipeline/vector-index.service.ts` | `ensureVisibilityMapping`、`updateVisibility`、BM25 与 kNN 过滤 |
+| | 修改 | `src/search/search.controller.ts` | 全文检索传入 `accessFromUser(user)` |
+| **AI 与图谱** | 修改 | `src/ai/hybrid-retrieval.service.ts` | 接收 `user?: AuthUser` 并构造 `scope`（缺省受限） |
+| | 修改 | `src/ai/ai-chat.service.ts` | 调用检索时传入 `user` |
+| | 修改 | `src/ai/ai-stream.service.ts` | 调用检索时传入 `user` |
+| | 修改 | `src/ai/ai.controller.ts` | `POST /rag/search` 传入 `@CurrentUser()` |
+| | 修改 | `src/graph/graph.controller.ts` | 4 个图谱接口统一传入 `accessFromUser(user)` |
+| | 修改 | `src/pipeline/graph-build.service.ts` | 节点写入可见性属性、新增 `updateVisibility`、全查询接入权限过滤 |
+| **测试文件** | 新增 | `test-files/03~06-*.pdf`（4 个 PDF） | 可见性与多文档测试样本（信息安全/采购/数据分级/考勤 SOP） |
+
