@@ -773,3 +773,55 @@ async getUserPermissionCodes(userId: string): Promise<string[]> {
 | **AI 控制器** | 修改 | `src/ai/ai.controller.ts` | `POST /ai/chat` 注入当前用户；增加会话 CRUD 系列端点 |
 | **AI 模块封装** | 修改 | `src/ai/ai.module.ts` | 声明并注入 `ChatSessionService` 提供者 |
 
+
+---
+
+## 十四、从 v13 到 v14：流式 Agent 对话（UI Message Stream）、联网搜索、思考过程透传与 Rerank 阈值过滤
+
+### 14.1 架构演进与核心目标
+在 v13 完成 RAG 问答会话与消息持久化之后，v14 重点将问答链路升级为面向前端 `useChat` 的**流式 Agent 对话协议**，并补齐联网兜底搜索、思考过程透传与重排分数阈值过滤：
+
+1. **引入 Vercel AI SDK 与 LangChain Agent 流式适配**：
+   - 新增依赖 `ai`（`^7.0.93`）、`@ai-sdk/langchain`（`^3.0.93`）、`langchain`（`^1.5.10`），升级 `@langchain/core`（`^1.2.5` → `^1.2.9`）。
+   - 通过 `createAgent` + `modelCallLimitMiddleware({ runLimit: 4, exitBehavior: 'end' })` 限制单次调用最多触发 4 次模型调用，防止工具循环失控，超限时正常结束而非抛错。
+   - 使用 `createUIMessageStream` + `pipeUIMessageStreamToResponse` 输出 UI Message Stream 协议，在 `execute` 内先下发 `data-session`、`data-status`、`data-retrieve`、`data-sources`、`source-document` 事件，再 `merge` `toUIMessageStream(mapReasoningStream(...), { sendStart: false, sendFinish: false })`。
+2. **DashScope 思考过程（Reasoning）兼容透传**：
+   - `ChatOpenAI` 默认开启 `enable_thinking: true`（由环境变量 `LLM_ENABLE_THINKING` 控制，代码逻辑为 `!== 'false'` 即开启，不设置时也默认开启），同时设置 `streamUsage: false`。
+   - 编写 `mapReasoningStream` / `attachDashScopeReasoning`，递归查找 `additional_kwargs.reasoning_content` 并改写为 `@ai-sdk/langchain` 识别的 `additional_kwargs.reasoning.summary`，使用 `seen: Set` 防止循环引用。
+3. **联网搜索工具（Bocha Web Search）**：
+   - 新增 `WebSearchService` 对接 `https://api.bochaai.com/v1/web-search`，注册为 Agent 的 `web_search` tool；当 `BOCHA_API_KEY` 未配置、HTTP 非 200 或返回码非 200 时，返回结构化 `error` 文案而不抛出未捕获异常。
+4. **Rerank 响应兼容与分数阈值过滤**：
+   - `RerankerService` 同时兼容 `body.output?.results` 与顶层 `body.results`。
+   - `HybridRetrievalService` 改为对全部 RRF 候选（`fused.length`）做 rerank，再按 `RAG_MIN_SCORE`（默认 `0.4`，`0` 表示不过滤）过滤低相关度块后截取 `topK`；RRF 降级时不生效。
+5. **流式会话标题更新与落库**：
+   - `ChatSessionService` 新增 `touchTitle`，在会话仍为默认标题 `新对话` 时用首问覆盖。
+   - `AiStreamService` 在 `onFinish` 中从 `responseMessage.parts` 提取文本并匹配 `[n]` 引用编号（未匹配到时保存空数组 `[]`，与非流式 `AiChatService` 回退全部召回的行为不同），调用 `appendTurn` 落库。
+   - **当前边界说明**：`streamChat` 目前仅提取 `messages` 中最后一条用户文本（`lastUserText`）传入 Agent，并未将历史对话轮次送给模型；且 `ChatStreamDto` 需对 `useChat` 额外字段（如 `id`、`trigger`、`messageId`）显式声明 `@Allow()`，以兼容全局 `forbidNonWhitelisted: true` 校验。
+
+---
+
+### 14.2 涉及变动的文件清单总览
+
+| 模块分类 | 变更类型 | 文件路径 | 核心职责 |
+| :--- | :---: | :--- | :--- |
+| **环境配置** | 修改 | `.env.example` | 新增 `RAG_MIN_SCORE`、`LLM_ENABLE_THINKING`、`BOCHA_API_KEY` 配置说明 |
+| **依赖管理** | 修改 | `package.json`、`pnpm-lock.yaml` | 新增 `ai`、`@ai-sdk/langchain`、`langchain`，升级 `@langchain/core` |
+| **检索重排优化** | 修改 | `src/ai/reranker.service.ts` | 兼容顶层 `body.results` 响应结构 |
+| | 修改 | `src/ai/hybrid-retrieval.service.ts` | 全量 rerank 后按 `RAG_MIN_SCORE` 过滤再截断 `topK` |
+| **联网搜索服务** | 新建 | `src/ai/web-search.service.ts` | 封装 Bocha Web Search API 与错误提示返回 |
+| **流式请求 DTO** | 新建 | `src/ai/dto/chat-stream.dto.ts` | 校验 `useChat` 请求体，放行额外协议字段 |
+| **会话管理服务** | 修改 | `src/ai/chat-session.service.ts` | 新增 `touchTitle` 方法，默认标题时用首问覆盖 |
+| **流式 Agent 服务** | 新建 | `src/ai/ai-stream.service.ts` | 编排 RAG 检索、LangChain Agent、联网工具、思考内容转换、UI Message Stream 输出与 `onFinish` 落库 |
+| **AI 控制器** | 修改 | `src/ai/ai.controller.ts` | 新增 `POST /ai/chat/stream` 流式端点（使用 `@Res()`） |
+| **AI 模块封装** | 修改 | `src/ai/ai.module.ts` | 注册 `AiStreamService` 与 `WebSearchService` |
+
+---
+
+### 14.3 环境变量新增清单
+
+| 变量名 | 默认值/示例 | 说明 |
+| :--- | :--- | :--- |
+| `RAG_MIN_SCORE` | `0.4` | rerank 相关度下限（0–1）；设为 `0` 表示不过滤；RRF 降级时不生效 |
+| `LLM_ENABLE_THINKING` | 未设置时代码默认开启 | 设为 `'false'` 时关闭 `enable_thinking` |
+| `BOCHA_API_KEY` | 空（可选） | Bocha 联网搜索 Key；不配置时 `web_search` 返回提示信息 |
+
