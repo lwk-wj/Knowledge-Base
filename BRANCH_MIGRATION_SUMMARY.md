@@ -951,3 +951,41 @@ async getUserPermissionCodes(userId: string): Promise<string[]> {
 | `MEM0_TOP_K` | `5` | Mem0 每层检索条数 |
 | `LANGSMITH_TRACING` / `LANGSMITH_API_KEY` / `LANGSMITH_PROJECT` | 注释（可选） | LangSmith 链路追踪配置 |
 
+
+---
+
+## 十七、从 v16 到 v17：Agentic RAG 闭环（意图路由 + 切题评估 + 改写再查 + 按意图挂载工具 + 上下文隔离）
+
+### 17.1 架构演进与核心目标
+在 v16 完成多轮对话记忆体系之后，v17 将固定单次 RAG 升级为**完整的 Agentic RAG 闭环**，区分了 5 种意图并支持检索切题自评估与自动改写重查（知识库最多两次，仍不足才按意图决定是否联网）：
+
+1. **五分类意图路由与按需工具挂载（`ChatQueryRewriteService.classify`）**：
+   - 将原 `rewrite` 升级为 `classify`，输出 5 类意图：`chitchat`（闲聊）、`profile`（个人偏好/身份）、`kb`（内部制度流程）、`web`（公开时效信息）、`kb_then_web`（先查库，不够再联网）以及 `standalone_query`。
+   - 失败默认兜底为 `kb`，避免漏检内部制度。
+   - **按意图挂载工具**：`allowRetrieve` 为真才挂 `retrieve_knowledge` + `rewrite_query`；`allowWeb` 为真才挂 `web_search`（从源头杜绝闲聊乱调联网工具）。
+2. **检索切题评估与改写重查闭环（`src/ai/agentic-retrieve.ts`）**：
+   - `retrieveAndGrade`：执行单次混合检索并调用 `gradeHits` 评估切题性（无命中 `empty` 不调模型；评估失败默认放行避免误杀）；返回 `rawHits`（给改写器）、`hits`（切题才有）、`grade`、`eval`（推给前端 `data-eval` 卡片）和 `usedQuery`。
+   - `retrieveUntilRelevant`：供非流式 `POST /ai/chat` 使用的无 Agent 等价闭环——首轮查 → 评估 → 若不切题/为空则调用 `rewriteAfterRetrieve` 换词再查一次。
+3. **内部模型调用隔离（`invokeIsolated`）**：
+   - 流式 Agent 运行期间，`AsyncLocalStorage` 会让工具内部调用的评估/改写模型继承外层 callbacks，导致内部 JSON 泄漏进前端 `messages` 流变成回答正文。
+   - 使用 `AsyncLocalStorageProviderSingleton.runWithConfig({ callbacks: [], tags: ['kh-internal'], metadata: { khInternal: true } }, run, true)` 彻底隔离内部 LLM 调用，并关闭 `streaming: false`。
+4. **流式 Agent 改为按请求动态创建（`AiStreamService.createTurnAgent`）**：
+   - 每次对话按本轮 `plan` 动态创建 Agent、`tools`（`retrieve_knowledge`、`rewrite_query`、`web_search`）和专属 `systemForPlan(plan)`。
+   - `modelCallLimitMiddleware` 的 `runLimit` 从 `4` 提升至 `6`（留出检索/评估/改写/再检索/联网/作答空间）。
+   - 前端 UI Message Stream 新增 `data-intent`（意图识别卡）和 `data-eval`（检索切题评估卡）事件；`packRetrieveResult` 支持多轮检索时按 `persistSources.length` 累加引用编号 `[n]`。
+5. **非流式 `AiChatService` 同步升级**：
+   - 注入 `WebSearchService`，改为 `classify` → `retrieveUntilRelevant` →（`allowWeb` 且无知识库需求或 `kbInsufficient` 时）联网搜索 → 动态 `buildSystemPrompt` 作答。
+
+---
+
+### 17.2 涉及变动的文件清单总览（共 6 个文件，无新增依赖与环境变量）
+
+| 模块分类 | 变更类型 | 文件路径 | 核心职责 |
+| :--- | :---: | :--- | :--- |
+| **Agentic 检索工具** | 新建 | `src/ai/agentic-retrieve.ts` | 封装 `retrieveAndGrade`（单步检索+评估）与 `retrieveUntilRelevant`（非流式重查闭环） |
+| **路由/评估/改写** | 修改 | `src/ai/chat-query-rewrite.service.ts` | 新增 `invokeIsolated` 隔离上下文、`classify` 五分类路由、`gradeHits` 切题评估、`rewriteAfterRetrieve` 重查改写 |
+| **流式 Agent** | 修改 | `src/ai/ai-stream.service.ts` | 改为 `createTurnAgent` 按意图动态挂载 3 个工具，增加 `data-intent`/`data-eval`、`systemForPlan` 与 `packRetrieveResult` |
+| **非流式问答** | 修改 | `src/ai/ai-chat.service.ts` | 注入 `WebSearchService`，接入 `classify`、`retrieveUntilRelevant`、按需联网与动态 Prompt |
+| **AI 控制器** | 修改 | `src/ai/ai.controller.ts` | 更新 `/ai/chat` 与 `/ai/chat/stream` 接口注释说明 |
+| **自测文档** | 新建 | `agentic-rag.md` | Agentic RAG 5 类意图、改写重查与联网兜底自测题 |
+
