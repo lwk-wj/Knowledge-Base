@@ -888,3 +888,66 @@ async getUserPermissionCodes(userId: string): Promise<string[]> {
 | | 修改 | `src/pipeline/graph-build.service.ts` | 节点写入可见性属性、新增 `updateVisibility`、全查询接入权限过滤 |
 | **测试文件** | 新增 | `test-files/03~06-*.pdf`（4 个 PDF） | 可见性与多文档测试样本（信息安全/采购/数据分级/考勤 SOP） |
 
+
+---
+
+## 十六、从 v15 到 v16：多轮对话记忆体系（短期热窗口 + Mem0 长期记忆 + 检索改写 + 摘要压缩）
+
+### 16.1 架构演进与核心目标
+在 v15 打通文档级可见性权限隔离之后，v16 正式补齐了**真正的多轮上下文问答与记忆体系**，覆盖短期工作记忆、跨会话长期记忆、追问指代消解与 Agent 历史摘要压缩：
+
+1. **对话短期记忆（Redis 热窗口 + Postgres 回填，`ChatShortMemoryService`）**：
+   - 仅存 `HumanMessage` / `AIMessage` 原文（不含检索资料、思考与 Mem0 系统消息），通过 LangChain `mapChatMessagesToStoredMessages` / `mapStoredMessagesToChatMessages` 序列化至 Redis。
+   - 默认 TTL `86400s`、窗口上限 `20` 条、前缀 `kh:chat`；key 格式 `${keyPrefix}:${userId}:${sessionId}:messages`。
+   - Redis miss 或故障时从 `ChatSessionService.listRecentMessages` 回填并重新写入 Redis（TTL 到期不丢历史）。
+2. **对话长期记忆（Mem0 双层隔离，`ChatLongMemoryService`）**：
+   - 新增依赖 `mem0ai`（`^3.1.8`）；未配置 `MEM0_API_KEY` 时自动跳过，不影响正常问答。
+   - 使用结构化输出分类器判断本轮是否需要写入：
+     - **user 层（跨会话）**：身份、岗位、团队自称、回答偏好、持久约束（`userId` 维度）。
+     - **session 层（仅当前会话）**：本轮任务、进度、待办、临时约定（`userId` + `runId: sessionId`）。
+   - 严禁将知识库制度条文、负责人、联网结果写入用户记忆，避免记忆污染文档事实；检索出的记忆仅作 `SystemMessage` 背景提示。
+   - 异步 fire-and-forget 写入；删除会话时同步调用 `shortMemory.clear` 与 `longMemory.clearSession`。
+3. **检索前查询改写（`ChatQueryRewriteService`）**：
+   - 在多轮追问场景下，使用 `withStructuredOutput` 将当前问题改写为独立短查询（`standalone_query`），消解「这个 / 那个 / 谁负责」等指代，并输出 `need_retrieve`。
+   - 寒暄、致谢等闲聊返回 `need_retrieve=false`，跳过知识库检索，避免回复“知识库里没有相关内容”。
+   - 仅取最近 4 条消息构造精简上下文（用户 200 字、助手 120 字），避免制度原文污染 query；失败或未配置 Key 时安全回退原问题。
+4. **Agent 对话摘要中间件（`summarizationMiddleware`）**：
+   - 在 `AiStreamService` 中新增不开启思考的 `compactLlm`（`temperature: 0`）供 `summarizationMiddleware` 使用。
+   - `trigger: { messages: 12 }`、`keep: { messages: 6 }`，超长对话自动用中文压缩为话题、结论、待办，不写入知识库条文。
+5. **非流式与流式双链路统一接入**：
+   - `AiChatService` 与 `AiStreamService` 均改为：加载工作历史 → 检索改写 → 并行执行（按需 RAG 检索 + Mem0 检索）→ 组装 `[memoryMsg, ...history, userTurn]` 调用模型 → 落库 + 更新短期记忆 + 异步触发长期记忆分类写入。
+   - `AiStreamService` 在改写阶段额外下发 `data-status`（`stage: 'rewrite'`），`data-retrieve.query` 改为实际检索用的 `plan.query`。
+
+---
+
+### 16.2 涉及变动的文件清单总览（共 12 个文件）
+
+| 模块分类 | 变更类型 | 文件路径 | 核心职责 |
+| :--- | :---: | :--- | :--- |
+| **环境配置** | 修改 | `.env.example` | 新增短期记忆、查询改写、Mem0 与 LangSmith 追踪配置说明 |
+| **依赖管理** | 修改 | `package.json`、`pnpm-lock.yaml` | 新增 `mem0ai`（`^3.1.8`） |
+| **记忆工具** | 新建 | `src/ai/chat-memory.util.ts` | 消息文本提取、工作消息过滤、DB 行转 LangChain 消息、改写上下文压缩 |
+| **短期记忆** | 新建 | `src/ai/chat-short-memory.service.ts` | Redis 热窗口读写/追加/清理 |
+| **长期记忆** | 新建 | `src/ai/chat-long-memory.service.ts` | Mem0 检索、结构化分类、user/session 双层写入与会话清理 |
+| **查询改写** | 新建 | `src/ai/chat-query-rewrite.service.ts` | 多轮指代消解与 `need_retrieve` 意图判断 |
+| **会话服务** | 修改 | `src/ai/chat-session.service.ts` | 新增 `listRecentMessages`；删除会话时联动清理短期与长期记忆 |
+| **非流式问答** | 修改 | `src/ai/ai-chat.service.ts` | 接入历史加载、查询改写、并行检索与双层记忆读写 |
+| **流式问答** | 修改 | `src/ai/ai-stream.service.ts` | 接入 `summarizationMiddleware`、历史加载、改写状态事件、双层记忆读写 |
+| **AI 模块** | 修改 | `src/ai/ai.module.ts` | 注册短期记忆、长期记忆、查询改写 3 个 Service |
+| **自测文档** | 新建 | `chat-memory.md` | 检索改写、短期记忆、Mem0 user/session 层前端自测题 |
+
+---
+
+### 16.3 环境变量新增清单
+
+| 变量名 | 默认值/示例 | 说明 |
+| :--- | :--- | :--- |
+| `CHAT_SHORT_MEMORY_TTL_SECONDS` | `86400` | Redis 短期记忆过期时间（秒） |
+| `CHAT_SHORT_MEMORY_MAX_MESSAGES` | `20` | Redis 短期记忆保留的最大消息条数 |
+| `CHAT_SHORT_MEMORY_KEY_PREFIX` | `kh:chat` | Redis key 前缀（可选） |
+| `AI_QUERY_REWRITE_TIMEOUT_MS` | `15000` | 查询改写超时时间（毫秒，可选） |
+| `MEM0_API_KEY` | 空（可选） | Mem0 长期记忆 API Key，不配则跳过 |
+| `MEM0_HOST` | `https://api.mem0.ai` | Mem0 端点（可选） |
+| `MEM0_TOP_K` | `5` | Mem0 每层检索条数 |
+| `LANGSMITH_TRACING` / `LANGSMITH_API_KEY` / `LANGSMITH_PROJECT` | 注释（可选） | LangSmith 链路追踪配置 |
+
