@@ -1142,3 +1142,67 @@ async getUserPermissionCodes(userId: string): Promise<string[]> {
 | `MINERU_POLL_INTERVAL_MS` | `3000` | 轮询间隔（毫秒） |
 | `MINERU_POLL_TIMEOUT_MS` | `600000` | 轮询超时时间（毫秒） |
 
+
+---
+
+## 二十一、从 v20 到 v21：文档协作与知识社区全套件（分类树 / 版本历史 / 评论点赞收藏 / 外链分享 / 站内通知）
+
+### 21.1 架构演进与核心目标
+在 v20 接入 MinerU 精准解析之后，v21 一次性补齐了企业知识库完整的**内容治理与社交互动闭环**：
+
+1. **PostgreSQL 增量表结构与权限码（`init-scripts/postgresql/init.sql`、`permissions.ts`）**：
+   - 新增 7 张表：`kh_category`、`kh_comment`、`kh_document_like`、`kh_document_favorite`、`kh_document_share`、`kh_document_version`、`kh_notification`（含部分索引 `idx_kh_notification_unread`）。
+   - 预置 3 个默认分类：`制度规范`、`技术文档`、`操作手册`。
+   - 新增 3 个权限码：`document:category`、`document:category:query`、`document:version`（`kh_permission` 同步插入）。
+2. **站内通知模块（`src/notification/`）**：
+   - 新增独立 `NotificationModule`，提供 `GET /notifications`、`GET /notifications/unread-count`、`POST /notifications/read-all`、`POST /notifications/:id/read`、`POST /notifications/broadcast`（仅 `ROLE_ADMIN`）。
+3. **分类树管理（`CategoryService` + `CategoryController`）**：
+   - 暴露 `GET /categories/tree`、`POST /categories`、`PUT /categories/:id`、`DELETE /categories/:id`；
+   - `DocumentService` 在创建/更新时校验分类有效性（`normalizeCategoryId`），在列表/详情中聚合返回 `categoryName`。
+4. **文档版本历史与回滚（`DocumentVersionService`）**：
+   - 创建文档时记录初始版本 v1（`recordInitial`），修改正文时同步备份旧版本与写入新版本（`recordContentChange`）。
+   - 暴露 `GET /documents/:id/versions` 与 `POST /documents/:id/versions/:versionId/restore`。
+5. **互动与外链分享（`DocumentSocialService`、`DocumentShareService`、`DocumentEngagementController`、`ShareController`）**：
+   - 评论、点赞、收藏：`GET /favorites`、`POST /documents/:id/likes`、`POST /documents/:id/favorites`、`GET/POST /documents/:id/comments`、`DELETE /documents/:id/comments/:commentId`；详情 `GET /documents/:id` 合并返回 `social.flags(id, userId)`（如是否已点赞/收藏）。
+   - 外链分享：文档侧管理 `GET/POST /documents/:id/shares`、`DELETE /documents/:id/shares/:shareId`（支持过期时间、关闭撤销与 bcrypt 密码保护）；公开访问 `GET /shares/:code` 与 `POST /shares/:code/access`（标 `@Public()`）。
+6. **其他细节增强**：
+   - `markdown.util.ts` 新增 `stripNullBytes` 并接入 `cleanMarkdown` 与 `DocumentService.update`，解决 MinerU 解析出 `0x00` 字节被 PostgreSQL UTF-8 拒绝写入的问题。
+   - `QueryDocumentDto` 新增 `mine?: boolean` 参数，支持只查看当前登录用户自己的文档（含草稿）。
+
+> **存量数据库提醒**：`init.sql` 仅在全新空数据卷首次启动时执行。已有数据库必须手动执行 v21 的增量建表与 `kh_permission` / `kh_category` 插入 SQL（全部带 `IF NOT EXISTS` / `ON CONFLICT DO NOTHING`，可安全重复执行）。
+
+---
+
+### 21.2 涉及变动的文件清单总览（共 28 个文件）
+
+| 模块分类 | 变更类型 | 文件路径 | 核心职责 |
+| :--- | :---: | :--- | :--- |
+| **数据库与权限** | 修改 | `init-scripts/postgresql/init.sql` | 新增 7 张表、索引、3 个默认分类与 3 个权限码 |
+| | 修改 | `src/common/constants/permissions.ts` | 新增 `documentCategory` / `documentCategoryQuery` / `documentVersion` |
+| **站内通知模块** | 新建 | `src/notification/notification.entity.ts` | `kh_notification` 实体 |
+| | 新建 | `src/notification/notification.dto.ts` | 通知查询与广播 DTO |
+| | 新建 | `src/notification/notification.service.ts` | 通知发送、未读计数、已读与广播 |
+| | 新建 | `src/notification/notification.controller.ts` | `/notifications/*` 5 个端点 |
+| | 新建 | `src/notification/notification.module.ts` | 导出 `NotificationService` |
+| **分类模块** | 新建 | `src/document/entities/category.entity.ts` | `kh_category` 实体 |
+| | 新建 | `src/document/dto/category.dto.ts` | 分类 CRUD DTO |
+| | 新建 | `src/document/category.service.ts` | 分类树构建、有效性校验与批量查名 |
+| | 新建 | `src/document/category.controller.ts` | `/categories/*` 4 个端点 |
+| **互动/分享/版本实体** | 新建 | `src/document/entities/comment.entity.ts` | `kh_comment` 实体 |
+| | 新建 | `src/document/entities/document-like.entity.ts` | `kh_document_like` 实体 |
+| | 新建 | `src/document/entities/document-favorite.entity.ts` | `kh_document_favorite` 实体 |
+| | 新建 | `src/document/entities/document-share.entity.ts` | `kh_document_share` 实体 |
+| | 新建 | `src/document/entities/document-version.entity.ts` | `kh_document_version` 实体 |
+| | 新建 | `src/document/dto/social.dto.ts` | 评论/分享相关 DTO |
+| **互动/分享/版本服务与控制器** | 新建 | `src/document/document-social.service.ts` | 点赞、收藏、评论、`flags` 与通知联动 |
+| | 新建 | `src/document/document-share.service.ts` | 分享链接创建/撤销/密码校验与公开访问 |
+| | 新建 | `src/document/document-version.service.ts` | 版本记录与回滚 |
+| | 新建 | `src/document/document-engagement.controller.ts` | `FavoriteController` + `DocumentEngagementController`（10 个端点） |
+| | 新建 | `src/document/share.controller.ts` | 公开分享访问 `/shares/:code` 与 `/shares/:code/access` |
+| **文档主模块与工具** | 修改 | `src/document/parser/utils/markdown.util.ts` | 新增 `stripNullBytes` |
+| | 修改 | `src/document/dto/query-document.dto.ts` | 新增 `mine?: boolean` |
+| | 修改 | `src/document/document.service.ts` | 接入分类校验/名称、版本快照、`stripNullBytes` 与 `mine` 过滤 |
+| | 修改 | `src/document/document.controller.ts` | 详情 `GET /documents/:id` 合并返回 `social.flags` |
+| | 修改 | `src/document/document.module.ts` | 引入 `NotificationModule`，注册 3 控制器与 4 服务 |
+| **全局主模块** | 修改 | `src/app.module.ts` | 注册 7 个新实体与 `NotificationModule` |
+
