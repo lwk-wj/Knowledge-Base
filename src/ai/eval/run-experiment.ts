@@ -54,7 +54,7 @@ async function main() {
       name: 'agentic-rag',
       description: '流式 Agent：意图/工具/检索 Hit·Precision/拒答/忠实度',
       data,
-      task,
+      task: task as never,
       evaluators: AGENT_EVALUATORS,
       maxConcurrency: Number(process.env.EVAL_CONCURRENCY ?? 2),
       metadata: {

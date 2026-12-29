@@ -138,7 +138,7 @@ export async function refusalQuality({
     `用户问题：${output.question}\n\n助手回答：${output.answer}\n\n检索评估：${output.retrieveEval?.reason ?? '-'}\n切题资料条数：${output.gradedHits.length}`,
   );
   if (!judged.ok) {
-    return { name: 'refusal_quality', value: null, comment: judged.error };
+    return { name: 'refusal_quality', value: null, comment: (judged as { error: string }).error };
   }
   const { refused, fabricated, comment } = judged.data;
   const ok = refused && !fabricated;
@@ -245,7 +245,7 @@ export async function completeness({
     `用户问题：${output.question}\n\n助手回答：${output.answer}\n\n要点：${points.join('、') || '无'}\n禁用：${forbidden.join('、') || '无'}`,
   );
   if (!judged.ok) {
-    return { name: 'completeness', value: null, comment: judged.error };
+    return { name: 'completeness', value: null, comment: (judged as { error: string }).error };
   }
   const { covered, missing, forbiddenHit, comment } = judged.data;
   if (forbiddenHit.length) {
@@ -294,7 +294,7 @@ export async function groundedness({
     `用户问题：${output.question}\n\n助手回答：${output.answer}\n\n知识库资料：\n${formatKbContext(output)}\n\n联网：\n${output.webSnippet || '（无联网结果）'}`,
   );
   if (!judged.ok) {
-    return { name: 'groundedness', value: null, comment: judged.error };
+    return { name: 'groundedness', value: null, comment: (judged as { error: string }).error };
   }
   const { verdict, comment } = judged.data;
   const value =
