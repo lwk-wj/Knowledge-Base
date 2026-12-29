@@ -989,3 +989,45 @@ async getUserPermissionCodes(userId: string): Promise<string[]> {
 | **AI 控制器** | 修改 | `src/ai/ai.controller.ts` | 更新 `/ai/chat` 与 `/ai/chat/stream` 接口注释说明 |
 | **自测文档** | 新建 | `agentic-rag.md` | Agentic RAG 5 类意图、改写重查与联网兜底自测题 |
 
+
+---
+
+## 十八、从 v17 到 v18：GraphRAG 知识图谱并行检索接入 Agentic RAG
+
+### 18.1 架构演进与核心目标
+在 v17 完成 Agentic RAG 闭环之后，v18 将 **Neo4j 知识图谱作为与文档知识库并列的检索源（GraphRAG）** 正式接入对话链路：
+
+1. **图谱对话检索与权限过滤（`src/pipeline/graph-build.service.ts`）**：
+   - 新增类型 `GraphChatHit` 与辅助函数：`formatGraphContext`、`formatGraphSystemText`、`mergeGraphHits`、`splitGraphKeywords`。
+   - 新增 `retrieveForChat(keyword, limit = 8, scope?)`：
+     - 将模型传入的短名按空格/斜杠拆词去重，对 `KnowledgeEntity.name`（去书名号）和 `aliases` 做**相等 / 前缀 / 后缀**匹配（不用 `CONTAINS` 以免短词误命中长标题），按精确 > 前后缀 > 别名 > 名称长度排序。
+     - 严格接入 `neo4jDocumentAccessWhere`，非超管/审核员仅返回可见文档提及的实体与来源文档。
+     - 使用**同一 session 顺序执行**实体、关系（仅取命中实体间的 `RELATED_TO`）、来源文档（最多 8 篇）三次查询，避免并发共用 session 丢边。
+     - 明确约束：**图谱只说明实体关系，不能当制度原文**；Neo4j 不可用或未命中时返回空结果，不中断问答。
+2. **意图路由扩展图谱短实体词（`src/ai/chat-query-rewrite.service.ts`）**：
+   - `ChatRoutePlan` 新增 `graphQueries: string[]` 与 `allowGraph: boolean`（与 `allowRetrieve` 同步，仅 `kb` / `kb_then_web` 开启）。
+   - `routeSchema` 新增可选字段 `graph_queries`；`ROUTE_PROMPT` 要求拆出 2~4 字短实体名（如 `发票、报销`），禁止整句及无意义停用词（流程、要求、办法、如何等）。
+3. **非流式与流式双链路并行接入**：
+   - **`AiChatService`**：注入 `GraphBuildService`，意图识别后并行执行 `retrieveUntilRelevant` 与 `graph.retrieveForChat`；当 `kbInsufficient && !hasGraph` 时才直接回空；`graphMsg` 以独立 `SystemMessage` 注入模型上下文。
+   - **`AiStreamService`**：
+     - 注入 `GraphBuildService`；`KhUIMessage` 新增 `graph: GraphChatHit` 事件，`intent` 事件补 `graphQueries` / `allowGraph`。
+     - `ChatOpenAI.modelKwargs` 增加 `parallel_tool_calls: true`；`modelCallLimitMiddleware` 的 `runLimit` 从 `6` 提升到 `8`。
+     - `createTurnAgent` 新增 `retrieve_graph` 工具，要求首次检索与 `retrieve_knowledge` **同一次回复并行调用**，并将 `longMemory.search` 与 `classify` 并发启动以减少首字延迟。
+     - 提示词 `systemForPlan` 引导并行调用并强调图谱不可替代文档原文；`agent.stream` 直接传 `new HumanMessage(question)`。
+4. **其他配套**：
+   - `docker-compose.yml` 将 Neo4j 镜像版本从 `neo4j:latest` 固定为 `neo4j:2026.04.0`。
+   - `agentic-rag.md` 更新过程条与预期说明（意图 → 图谱 → 知识库 → 评估 → 改写 → 再检索 → 联网）。
+
+---
+
+### 18.2 涉及变动的文件清单总览（共 6 个文件，无新增 npm 依赖与环境变量）
+
+| 模块分类 | 变更类型 | 文件路径 | 核心职责 |
+| :--- | :---: | :--- | :--- |
+| **图谱检索** | 修改 | `src/pipeline/graph-build.service.ts` | 新增 `GraphChatHit`、格式化/合并/拆词函数与 `retrieveForChat` |
+| **意图路由** | 修改 | `src/ai/chat-query-rewrite.service.ts` | 新增 `graph_queries` / `graphQueries` / `allowGraph` |
+| **非流式问答** | 修改 | `src/ai/ai-chat.service.ts` | 注入 `GraphBuildService`，与知识库并行检索并注入 `SystemMessage` |
+| **流式 Agent** | 修改 | `src/ai/ai-stream.service.ts` | 开启并行工具调用、新增 `retrieve_graph` 工具与 `data-graph` 事件、`runLimit: 8` |
+| **基础设施** | 修改 | `docker-compose.yml` | 固定 Neo4j 镜像版本为 `neo4j:2026.04.0` |
+| **自测文档** | 修改 | `agentic-rag.md` | 更新 GraphRAG 过程条与验收说明 |
+
