@@ -1088,3 +1088,57 @@ async getUserPermissionCodes(userId: string): Promise<string[]> {
 | `EVAL_FILTER` | 空（可选） | 按用例 `id` 或 `suite` 过滤（如 `kb-hit`） |
 | `EVAL_USER_ID` | `eval-admin` | 评测时构造的管理员 `userId` |
 
+
+---
+
+## 二十、从 v19 到 v20：MinerU 精准文档解析接入 + RAG 完整 chunk 上下文
+
+### 20.1 架构演进与核心目标
+在 v19 完成 Langfuse 可观测性与自动化评测体系之后，v20 重点升级了**文档解析层**（解决扫描件、复杂表格、公式和老版本 Office 格式解析精度不足的问题），并取消了检索/评估链路对 chunk 正文的人工截断：
+
+1. **接入 MinerU 精准解析（`src/document/parser/mineru.parser.ts`）**：
+   - 对接官方批量上传接口 `/api/v4/file-urls/batch`，完整流程：申请上传链接 → `PUT` 原始文件（不带 `Content-Type`）→ 轮询 batch 状态获取 `full_zip_url` → 下载 zip 解压读取 `full.md` → 将 `images/` 内嵌图上传至 RustFS 并回写 Markdown 图片 URL。
+   - 支持格式扩展至：`pdf`、图片（`png` `jpg` `jpeg` `jp2` `webp` `gif` `bmp`，自动 `is_ocr: true`）、`doc`/`docx`、`ppt`/`pptx`、`xls`/`xlsx`；`txt`/`md` 仍本地 UTF-8 直读。
+   - 单文件大小上限从 `50MB` 提升至 `200MB`（`DocumentController` 与 `MineruParser` 同步对齐）。
+   - 解析服务重构：`FileParserService` 改注入 `MineruParser`（替换原 `RustfsService` + 本地 `pdf/docx/pptx/xlsx` 分支）；`DocumentModule` 注册 `MineruParser` provider。
+2. **取消 RAG 上下文与评估摘要的截断**：
+   - `AiChatService.buildContext`：移除 `800` 字截断，传入完整 `src.content`。
+   - `AiStreamService.packRetrieveResult`：移除 `800` 字截断，传入完整 `hit.content`。
+   - `ChatQueryRewriteService.summarizeHits`：移除 `180` 字截断，传入完整 `hit.content.trim()`，并将 `GRADE_PROMPT` 中「摘录」改为「正文」。
+3. **日志与文档微调**：
+   - `DocumentService.uploadAndCreateDocument` 在 `return` 前输出成功日志。
+   - `curl.md` 更新支持格式与 MinerU 解析依赖说明。
+
+---
+
+### 20.2 涉及变动的文件清单总览（共 10 个代码/文档文件 + 3 个测试 PDF）
+
+| 模块分类 | 变更类型 | 文件路径 | 核心职责 |
+| :--- | :---: | :--- | :--- |
+| **环境配置** | 修改 | `.env.example` | 新增 `MINERU_*` 8 项配置说明 |
+| **文档解析** | 新建 | `src/document/parser/mineru.parser.ts` | 封装 MinerU 上传、轮询、zip 解压与 RustFS 图片回写 |
+| | 修改 | `src/document/parser/file-parser.service.ts` | 切换为 PDF/图片/Office 走 `MineruParser`，`txt`/`md` 本地直读 |
+| **文档模块** | 修改 | `src/document/document.module.ts` | 注册 `MineruParser` provider |
+| | 修改 | `src/document/document.controller.ts` | 上传文件大小限制从 `50MB` 提升至 `200MB` |
+| | 修改 | `src/document/document.service.ts` | 调整注释与成功日志输出顺序 |
+| **AI 上下文优化** | 修改 | `src/ai/ai-chat.service.ts` | `buildContext` 移除 800 字截断 |
+| | 修改 | `src/ai/ai-stream.service.ts` | `packRetrieveResult` 移除 800 字截断 |
+| | 修改 | `src/ai/chat-query-rewrite.service.ts` | `summarizeHits` 移除 180 字截断，`GRADE_PROMPT` 改用「正文」 |
+| **文档与测试** | 修改 | `curl.md` | 更新支持格式与 MinerU 前置说明 |
+| | 新增 | `test-files/example.pdf`、`scanned-1page.pdf`、`某企业员工手册.pdf` | 复杂排版与扫描件解析测试样本 |
+
+---
+
+### 20.3 环境变量新增清单
+
+| 变量名 | 默认值/示例 | 说明 |
+| :--- | :--- | :--- |
+| `MINERU_API_TOKEN` | 空（必填） | MinerU API Token（在 `https://mineru.net/apiManage/token` 创建） |
+| `MINERU_API_BASE` | `https://mineru.net` | MinerU 接口域名 |
+| `MINERU_MODEL_VERSION` | `vlm` | 解析模型版本 |
+| `MINERU_LANGUAGE` | `ch` | 文档语言 |
+| `MINERU_ENABLE_FORMULA` | `true` | 是否开启公式识别 |
+| `MINERU_ENABLE_TABLE` | `true` | 是否开启表格识别 |
+| `MINERU_POLL_INTERVAL_MS` | `3000` | 轮询间隔（毫秒） |
+| `MINERU_POLL_TIMEOUT_MS` | `600000` | 轮询超时时间（毫秒） |
+
