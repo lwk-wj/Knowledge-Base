@@ -440,12 +440,12 @@ export class AiStreamService {
           ...(memoryMsg ? [memoryMsg] : []),
           new HumanMessage(trimmed),
         ],
-      },
+      } as never,
       langfuseHandler ? { callbacks: [langfuseHandler] } : undefined,
     );
     const answer =
       lastAssistantText(result.messages as BaseMessage[]) || '未能生成回答。';
-    const last = trace.retrieves.at(-1);
+    const last = trace.retrieves[trace.retrieves.length - 1];
     return {
       ...base,
       answer,
@@ -556,7 +556,7 @@ export class AiStreamService {
               ...history,
               new HumanMessage(question),
             ],
-          },
+          } as never,
           // messages：模型 token/思考；tools：retrieve / web_search，给适配包转成 tool-* 事件
           {
             streamMode: ['messages', 'tools'],
