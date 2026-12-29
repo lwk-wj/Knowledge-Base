@@ -1031,3 +1031,60 @@ async getUserPermissionCodes(userId: string): Promise<string[]> {
 | **基础设施** | 修改 | `docker-compose.yml` | 固定 Neo4j 镜像版本为 `neo4j:2026.04.0` |
 | **自测文档** | 修改 | `agentic-rag.md` | 更新 GraphRAG 过程条与验收说明 |
 
+
+---
+
+## 十九、从 v18 到 v19：Langfuse 可观测性追踪 + Agentic RAG 自动化评测体系
+
+### 19.1 架构演进与核心目标
+在 v18 完成 GraphRAG 并行检索之后，v19 补齐了**生产可观测性（Langfuse OpenTelemetry Tracing）**与**离线自动化评测实验（Golden Dataset + 9 大评分器 + Experiment Runner）**：
+
+1. **Langfuse OpenTelemetry 追踪基础设施（`src/observability/langfuse.ts` + `src/main.ts`）**：
+   - 新增依赖：`@langfuse/client`、`@langfuse/langchain`、`@langfuse/otel`、`@langfuse/tracing`（均 `^5.13.0`）、`@opentelemetry/api`（`^1.9.1`）、`@opentelemetry/sdk-node`（`^0.223.0`）。
+   - `startLangfuseTracing()` 在 `NestFactory.create` 之前启动 `NodeSDK` + `LangfuseSpanProcessor`；配了 `LANGFUSE_PUBLIC_KEY` 和 `LANGFUSE_SECRET_KEY` 才上报，未配时所有 helper 退化为透传空操作。
+   - `main.ts` 开启 `app.enableShutdownHooks()` 并在 `beforeExit` 时调用 `shutdownLangfuseTracing()` 确保 trace 刷盘。
+   - 封装 `withObservation`（包裹 Span 并记录 input/output）和 `withTraceAttrs`（传递 `userId` / `sessionId` / `tags`）。
+2. **全链路埋点接入**：
+   - `src/ai/chat-query-rewrite.service.ts`：`classify`、`gradeHits`、`rewriteAfterRetrieve` 全部包裹 `withObservation`（`intent-classify` / `grade-hits` / `rewrite-query`）。
+   - `src/ai/agentic-retrieve.ts`：`retrieveAndGrade` 包裹 `withObservation('retrieve-and-grade')`；`retrieveUntilRelevant` 返回类型抽为 `RetrieveLoopResult`，补充 `rawHits` 与 `retrieveCount` 供评测快照使用。
+   - `src/ai/ai-chat.service.ts`：`chat()` 新增可选 `options?: ChatOptions`（`persist` / `includeEval`），外层包裹 `withObservation('ai-chat')` + `withTraceAttrs`，内部拆出 `runChatTurn` 并在 `includeEval` 时挂载 `ChatEvalSnapshot`。
+   - `src/ai/ai-stream.service.ts`：流式 `Agent` 支持挂载 Langfuse `CallbackHandler`；新增 `runForEval(question, topK, user)` 方法复用线上同一个 Agent（通过 `silentWriter()` 与 `AgentEvalTrace` 记录真实工具调用痕迹，不建会话、不写短期/长期记忆）。
+3. **离线自动化评测体系（`src/ai/eval/`）**：
+   - `eval.types.ts`：定义 `ChatEvalHit`、`ChatEvalSnapshot`、`GoldenExpected`、`GoldenItem`。
+   - `golden-dataset.ts`：沉淀 9 条与 `agentic-rag.md` 对齐的黄金用例，覆盖 `routing` / `kb-hit` / `rewrite` / `kb-empty` / `web` 五个套件（使用文档标题子串 `relevantDocTitles` 避免不同环境 ID 不一致）。
+   - `evaluators.ts`：实现 9 个评分器（`intentMatch`、`toolPolicy`、`rewriteLoop`、`refusalQuality`、`hitAt5`、`precisionAt5`、`falseHit`、`completeness`、`groundedness`）并导出 `AGENT_EVALUATORS`，支持规则评分 + LLM Judge（`EVAL_JUDGE_MODEL`）。
+   - `run-experiment.ts`：在 `package.json` 新增 `eval:rag` 脚本；以管理员 `AuthUser` 启动 Nest 应用上下文，配了 Langfuse Key 时调用 `langfuse.experiment.run`，未配时直接在终端打印每条用例评分。
+
+---
+
+### 19.2 涉及变动的文件清单总览（共 13 个文件）
+
+| 模块分类 | 变更类型 | 文件路径 | 核心职责 |
+| :--- | :---: | :--- | :--- |
+| **环境配置** | 修改 | `.env.example` | 新增 `LANGFUSE_*` 与 `EVAL_*` 配置说明 |
+| **依赖与脚本** | 修改 | `package.json`、`pnpm-lock.yaml` | 新增 Langfuse 4 包与 OpenTelemetry 2 包，增加 `eval:rag` 脚本 |
+| **可观测性** | 新建 | `src/observability/langfuse.ts` | Langfuse NodeSDK 启停与 `withObservation` / `withTraceAttrs` 封装 |
+| | 修改 | `src/main.ts` | 启动/关闭钩子接入 Langfuse Tracing |
+| **评测框架** | 新建 | `src/ai/eval/eval.types.ts` | 评测快照与黄金集类型定义 |
+| | 新建 | `src/ai/eval/golden-dataset.ts` | 9 条黄金评测用例 |
+| | 新建 | `src/ai/eval/evaluators.ts` | 9 个规则与 LLM Judge 评分器（`AGENT_EVALUATORS`） |
+| | 新建 | `src/ai/eval/run-experiment.ts` | 离线评测运行入口（支持 Langfuse Experiment 或终端输出） |
+| **链路埋点与评测适配** | 修改 | `src/ai/agentic-retrieve.ts` | 埋点 + 返回 `RetrieveLoopResult`（`rawHits` / `retrieveCount`） |
+| | 修改 | `src/ai/chat-query-rewrite.service.ts` | 路由/评估/改写 3 处包裹 `withObservation` |
+| | 修改 | `src/ai/ai-chat.service.ts` | 支持 `ChatOptions`（`persist` / `includeEval`）与 Trace 埋点 |
+| | 修改 | `src/ai/ai-stream.service.ts` | 新增 `AgentEvalTrace`、`runForEval` 与 Langfuse `CallbackHandler` |
+
+---
+
+### 19.3 环境变量新增清单
+
+| 变量名 | 默认值/示例 | 说明 |
+| :--- | :--- | :--- |
+| `LANGFUSE_PUBLIC_KEY` | 空（可选） | Langfuse 公钥；与私钥同时配置才启用上报 |
+| `LANGFUSE_SECRET_KEY` | 空（可选） | Langfuse 私钥 |
+| `LANGFUSE_BASE_URL` | `https://cloud.langfuse.com` | Langfuse 服务地址（可选） |
+| `EVAL_JUDGE_MODEL` | `qwen-plus` | LLM Judge 使用的模型名 |
+| `EVAL_CONCURRENCY` | `2` | 实验并发数 |
+| `EVAL_FILTER` | 空（可选） | 按用例 `id` 或 `suite` 过滤（如 `kb-hit`） |
+| `EVAL_USER_ID` | `eval-admin` | 评测时构造的管理员 `userId` |
+
